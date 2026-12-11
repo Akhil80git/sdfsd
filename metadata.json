@@ -1,0 +1,6 @@
+{
+  "name": "SplitView",
+  "description": "Minimal multi-viewport browser for opening a URL across independent desktop and mobile screens.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
