@@ -1,7 +1,5 @@
 import type { DeviceKind } from '../shared/devices.ts';
 
-export type FrameMode = 'proxy' | 'direct';
-
 export function normalizeUrl(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || /\s/.test(trimmed)) {
@@ -28,41 +26,6 @@ export function normalizeUrl(raw: string): string | null {
   }
 
   return parsed.href;
-}
-
-export function buildFrameSrc(params: {
-  url: string;
-  session: string;
-  profileId: string;
-  width: number;
-  height: number;
-  mode: FrameMode;
-  nonce: number;
-}): string {
-  const { url, session, profileId, width, height, mode, nonce } = params;
-  if (mode === 'direct') {
-    return url;
-  }
-  const query = new URLSearchParams({
-    url,
-    session,
-    profile: profileId,
-    w: String(width),
-    h: String(height),
-    r: String(nonce),
-  });
-  return `/api/proxy?${query.toString()}`;
-}
-
-export function formatCompactUrl(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.host.replace(/^www\./, '');
-    const path = parsed.pathname === '/' ? '' : parsed.pathname;
-    return `${host}${path}${parsed.search}${parsed.hash}`;
-  } catch {
-    return rawUrl;
-  }
 }
 
 export function createSessionId(kind: DeviceKind): string {

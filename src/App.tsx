@@ -8,6 +8,7 @@ import {
   LayoutGrid,
   Monitor,
   RotateCw,
+  ShieldCheck,
   Smartphone,
   X,
   ZoomIn,
@@ -18,6 +19,7 @@ import type { DeviceKind } from './shared/devices.ts';
 import { CountStepper } from './components/CountStepper.tsx';
 import { ViewportFrame } from './components/ViewportFrame.tsx';
 import type { BrowserInstance } from './components/ViewportFrame.tsx';
+import { clearHtmlCache } from './utils/sandboxHtml.ts';
 import { createSessionId, normalizeUrl } from './utils/url.ts';
 
 type LayoutMode = 'row' | 'grid';
@@ -35,13 +37,14 @@ interface SavedPrefs {
   mobileCount: number;
   layout: LayoutMode;
   zoom: number;
+  forceDirect: boolean;
 }
 
 function loadPrefs(): SavedPrefs {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) {
-      return { desktopCount: 0, mobileCount: 3, layout: 'row', zoom: 1 };
+      return { desktopCount: 0, mobileCount: 3, layout: 'row', zoom: 1, forceDirect: false };
     }
     const parsed = JSON.parse(raw) as Partial<SavedPrefs>;
     const desktopCount =
@@ -57,9 +60,10 @@ function loadPrefs(): SavedPrefs {
       typeof parsed.zoom === 'number' && Number.isFinite(parsed.zoom)
         ? Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, parsed.zoom))
         : 1;
-    return { desktopCount, mobileCount, layout, zoom };
+    const forceDirect = parsed.forceDirect === true;
+    return { desktopCount, mobileCount, layout, zoom, forceDirect };
   } catch {
-    return { desktopCount: 0, mobileCount: 3, layout: 'row', zoom: 1 };
+    return { desktopCount: 0, mobileCount: 3, layout: 'row', zoom: 1, forceDirect: false };
   }
 }
 
@@ -72,20 +76,8 @@ function makeInstance(kind: DeviceKind, index: number, url: string): BrowserInst
     session,
     profile,
     url,
-    mode: 'proxy',
     nonce: 1,
-    loading: true,
   };
-}
-
-function clearServerSession(session: string): void {
-  fetch('/api/proxy/clear', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ session }),
-  }).catch(() => {
-    // Ignore transient network errors on background cleanup.
-  });
 }
 
 export default function App() {
@@ -94,6 +86,7 @@ export default function App() {
   const [mobileCount, setMobileCount] = useState(initialPrefs.mobileCount);
   const [layout, setLayout] = useState<LayoutMode>(initialPrefs.layout);
   const [zoom, setZoom] = useState(initialPrefs.zoom);
+  const [forceDirect, setForceDirect] = useState(initialPrefs.forceDirect);
 
   const [inputUrl, setInputUrl] = useState('');
   const [activeUrl, setActiveUrl] = useState<string | null>(null);
@@ -107,12 +100,12 @@ export default function App() {
 
   useEffect(() => {
     try {
-      const payload: SavedPrefs = { desktopCount, mobileCount, layout, zoom };
+      const payload: SavedPrefs = { desktopCount, mobileCount, layout, zoom, forceDirect };
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Storage unavailable.
     }
-  }, [desktopCount, mobileCount, layout, zoom]);
+  }, [desktopCount, mobileCount, layout, zoom, forceDirect]);
 
   useEffect(() => {
     const el = stageRef.current;
@@ -158,11 +151,7 @@ export default function App() {
         }
 
         const removeCount = currentOfKind.length - targetCount;
-        const removed = currentOfKind.slice(-removeCount);
-        const removeIds = new Set(removed.map((item) => item.id));
-        for (const item of removed) {
-          clearServerSession(item.session);
-        }
+        const removeIds = new Set(currentOfKind.slice(-removeCount).map((item) => item.id));
         return prev.filter((item) => !removeIds.has(item.id));
       });
     },
@@ -200,45 +189,33 @@ export default function App() {
         return created;
       }
 
+      clearHtmlCache();
       return prev.map((item) => ({
         ...item,
         url: normalized,
         nonce: item.nonce + 1,
-        loading: true,
       }));
     });
   };
 
-  const handleLoadedFrame = useCallback((id: string) => {
-    setInstances((prev) =>
-      prev.map((item) => (item.id === id && item.loading ? { ...item, loading: false } : item)),
-    );
-  }, []);
-
   const handleReloadAll = () => {
-    setInstances((prev) =>
-      prev.map((item) => ({ ...item, nonce: item.nonce + 1, loading: true })),
-    );
+    clearHtmlCache();
+    setInstances((prev) => prev.map((item) => ({ ...item, nonce: item.nonce + 1 })));
   };
 
   const handleFreshSessionsAll = () => {
+    clearHtmlCache();
     setInstances((prev) =>
-      prev.map((item) => {
-        clearServerSession(item.session);
-        return {
-          ...item,
-          session: createSessionId(item.profile.kind),
-          nonce: item.nonce + 1,
-          loading: true,
-        };
-      }),
+      prev.map((item) => ({
+        ...item,
+        session: createSessionId(item.profile.kind),
+        nonce: item.nonce + 1,
+      })),
     );
   };
 
   const handleResetAll = () => {
-    for (const item of instances) {
-      clearServerSession(item.session);
-    }
+    clearHtmlCache();
     setInstances([]);
     setActiveUrl(null);
     setInputUrl('');
@@ -250,7 +227,10 @@ export default function App() {
 
   const getFrameGeometry = (instance: BrowserInstance) => {
     if (instance.profile.kind === 'mobile') {
-      const boxHeight = Math.max(320, Math.round(innerStageHeight * (layout === 'grid' ? Math.min(1, zoom) : 1)));
+      const boxHeight = Math.max(
+        320,
+        Math.round(innerStageHeight * (layout === 'grid' ? Math.min(1, zoom) : 1)),
+      );
       const logicalWidth = instance.profile.width;
       const scale = zoom;
       if (Math.abs(scale - 1) < 0.002) {
@@ -364,67 +344,80 @@ export default function App() {
 
   return (
     <div className="h-full w-full flex flex-col overflow-hidden bg-black">
-      <header className="h-12 shrink-0 bg-black border-b border-neutral-900 px-3 flex items-center gap-2 sm:gap-2.5 overflow-x-auto overflow-y-hidden">
-        <form
-          onSubmit={handleOpenUrl}
-          className={`flex-1 min-w-[160px] max-w-lg h-8 rounded-lg border bg-[#0c0c0e] focus-within:bg-[#111114] pl-2.5 pr-0.5 flex items-center gap-2 transition-colors duration-150 ${
-            invalidInput
-              ? 'border-red-500/80'
-              : 'border-neutral-800 focus-within:border-neutral-600'
-          }`}
-        >
-          <Globe className="w-3.5 h-3.5 text-neutral-500 shrink-0" strokeWidth={1.85} />
-          <input
-            ref={inputRef}
-            type="text"
-            spellCheck={false}
-            autoComplete="off"
-            autoCapitalize="off"
-            value={inputUrl}
-            onChange={(e) => {
-              setInputUrl(e.target.value);
-              if (invalidInput) setInvalidInput(false);
-            }}
-            placeholder="https://"
-            aria-label="URL"
-            className="w-full bg-transparent font-mono text-[12px] text-white placeholder:text-neutral-600 focus:outline-none truncate"
-          />
-          <button
-            type="submit"
-            aria-label="Go"
-            className="h-6.5 w-6.5 shrink-0 inline-flex items-center justify-center rounded-md bg-white text-black hover:bg-neutral-200 active:scale-95 transition-colors duration-150 cursor-pointer"
+      <header className="h-12 shrink-0 bg-black border-b border-neutral-900 px-3 flex items-center justify-between gap-2 overflow-x-auto overflow-y-hidden">
+        <div className="flex items-center gap-2 min-w-0 flex-1">
+          <form
+            onSubmit={handleOpenUrl}
+            className={`flex-1 min-w-[140px] max-w-md h-8 rounded-lg border bg-[#0c0c0e] focus-within:bg-[#111114] pl-2.5 pr-0.5 flex items-center gap-2 transition-colors duration-150 ${
+              invalidInput
+                ? 'border-red-500/80'
+                : 'border-neutral-800 focus-within:border-neutral-600'
+            }`}
           >
-            <ArrowRight className="w-3.5 h-3.5" strokeWidth={2.2} />
-          </button>
-        </form>
+            <Globe className="w-3.5 h-3.5 text-neutral-500 shrink-0" strokeWidth={1.85} />
+            <input
+              ref={inputRef}
+              type="text"
+              spellCheck={false}
+              autoComplete="off"
+              autoCapitalize="off"
+              value={inputUrl}
+              onChange={(e) => {
+                setInputUrl(e.target.value);
+                if (invalidInput) setInvalidInput(false);
+              }}
+              placeholder="https://"
+              aria-label="URL"
+              className="w-full bg-transparent font-mono text-[12px] text-white placeholder:text-neutral-600 focus:outline-none truncate"
+            />
+            <button
+              type="submit"
+              aria-label="Go"
+              className="h-6.5 w-6.5 shrink-0 inline-flex items-center justify-center rounded-md bg-white text-black hover:bg-neutral-200 active:scale-95 transition-colors duration-150 cursor-pointer"
+            >
+              <ArrowRight className="w-3.5 h-3.5" strokeWidth={2.2} />
+            </button>
+          </form>
 
-        <div className="h-4 w-px bg-neutral-800 shrink-0" aria-hidden="true" />
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <CountStepper
-            icon={<Monitor className="w-3.5 h-3.5" strokeWidth={1.85} />}
-            value={desktopCount}
-            min={0}
-            max={MAX_DESKTOPS}
-            label="Desktop"
-            onChange={(n) => syncKindCount('desktop', n)}
-            compact
-          />
           <div className="h-4 w-px bg-neutral-800 shrink-0" aria-hidden="true" />
-          <CountStepper
-            icon={<Smartphone className="w-3.5 h-3.5" strokeWidth={1.85} />}
-            value={mobileCount}
-            min={0}
-            max={MAX_MOBILES}
-            label="Mobile"
-            onChange={(n) => syncKindCount('mobile', n)}
-            compact
-          />
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            <CountStepper
+              icon={<Monitor className="w-3.5 h-3.5" strokeWidth={1.85} />}
+              value={desktopCount}
+              min={0}
+              max={MAX_DESKTOPS}
+              label="Desktop"
+              onChange={(n) => syncKindCount('desktop', n)}
+              compact
+            />
+            <div className="h-4 w-px bg-neutral-800 shrink-0" aria-hidden="true" />
+            <CountStepper
+              icon={<Smartphone className="w-3.5 h-3.5" strokeWidth={1.85} />}
+              value={mobileCount}
+              min={0}
+              max={MAX_MOBILES}
+              label="Mobile"
+              onChange={(n) => syncKindCount('mobile', n)}
+              compact
+            />
+          </div>
         </div>
 
-        <div className="flex-1 hidden md:block" />
-
         <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setForceDirect((v) => !v)}
+            aria-label={forceDirect ? 'Switch to isolated mode' : 'Switch to direct mode'}
+            title={forceDirect ? 'Direct' : 'Isolated'}
+            className={`${barBtn} ${forceDirect ? 'text-white bg-neutral-900' : ''}`}
+          >
+            {forceDirect ? (
+              <Globe className="w-4 h-4" strokeWidth={1.85} />
+            ) : (
+              <ShieldCheck className="w-4 h-4" strokeWidth={1.85} />
+            )}
+          </button>
           <button
             type="button"
             onClick={() => setZoom((z) => Math.max(MIN_ZOOM, Number((z - ZOOM_STEP).toFixed(2))))}
@@ -521,7 +514,7 @@ export default function App() {
                 logicalWidth={geo.logicalWidth}
                 logicalHeight={geo.logicalHeight}
                 scale={geo.scale}
-                onLoaded={handleLoadedFrame}
+                forceDirect={forceDirect}
               />
             );
           })}

@@ -1,17 +1,21 @@
-import { memo } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { DeviceProfile } from '../shared/devices.ts';
-import { buildFrameSrc } from '../utils/url.ts';
-import type { FrameMode } from '../utils/url.ts';
+import { buildSandboxedHtml, fetchClientHtml } from '../utils/sandboxHtml.ts';
+import { normalizeUrl } from '../utils/url.ts';
 
 export interface BrowserInstance {
   id: string;
   session: string;
   profile: DeviceProfile;
   url: string;
-  mode: FrameMode;
   nonce: number;
-  loading: boolean;
+}
+
+interface ResolvedFrame {
+  kind: 'loading' | 'srcdoc' | 'direct';
+  srcDoc?: string;
+  directUrl?: string;
 }
 
 interface ViewportFrameProps {
@@ -22,7 +26,7 @@ interface ViewportFrameProps {
   logicalWidth: number;
   logicalHeight: number;
   scale: number;
-  onLoaded: (id: string) => void;
+  forceDirect: boolean;
 }
 
 export const ViewportFrame = memo(function ViewportFrame({
@@ -33,17 +37,79 @@ export const ViewportFrame = memo(function ViewportFrame({
   logicalWidth,
   logicalHeight,
   scale,
-  onLoaded,
+  forceDirect,
 }: ViewportFrameProps) {
-  const src = buildFrameSrc({
-    url: instance.url,
-    session: instance.session,
-    profileId: instance.profile.id,
-    width: instance.profile.width,
-    height: instance.profile.height,
-    mode: instance.mode,
-    nonce: instance.nonce,
-  });
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [frameUrl, setFrameUrl] = useState(instance.url);
+  const [localNonce, setLocalNonce] = useState(0);
+  const [resolved, setResolved] = useState<ResolvedFrame>(() =>
+    forceDirect ? { kind: 'direct', directUrl: instance.url } : { kind: 'loading' },
+  );
+  const [iframeBusy, setIframeBusy] = useState(true);
+
+  useEffect(() => {
+    setFrameUrl(instance.url);
+  }, [instance.url, instance.nonce, instance.session]);
+
+  const combinedNonce = instance.nonce + localNonce;
+
+  useEffect(() => {
+    let cancelled = false;
+
+    if (forceDirect) {
+      setIframeBusy(true);
+      setResolved({ kind: 'direct', directUrl: frameUrl });
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    setIframeBusy(true);
+    setResolved((prev) => (prev.kind === 'srcdoc' ? prev : { kind: 'loading' }));
+
+    fetchClientHtml(frameUrl, combinedNonce).then((doc) => {
+      if (cancelled) return;
+      if (doc) {
+        const html = buildSandboxedHtml({
+          html: doc.html,
+          finalUrl: doc.finalUrl,
+          session: instance.session,
+          profile: instance.profile,
+          parentOrigin: window.location.origin,
+        });
+        setResolved({ kind: 'srcdoc', srcDoc: html });
+      } else {
+        setResolved({ kind: 'direct', directUrl: frameUrl });
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [frameUrl, combinedNonce, forceDirect, instance.session, instance.profile]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (!iframeRef.current || event.source !== iframeRef.current.contentWindow) {
+        return;
+      }
+      const data = event.data as { type?: unknown; session?: unknown; url?: unknown } | null;
+      if (!data || data.session !== instance.session) {
+        return;
+      }
+      if (data.type === 'splitview:link' && typeof data.url === 'string') {
+        const valid = normalizeUrl(data.url);
+        if (valid) {
+          setFrameUrl(valid);
+        }
+      } else if (data.type === 'splitview:reload') {
+        setLocalNonce((n) => n + 1);
+      }
+    };
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [instance.session]);
 
   const isMobile = instance.profile.kind === 'mobile';
   const isNative = Math.abs(scale - 1) < 0.002;
@@ -56,10 +122,11 @@ export const ViewportFrame = memo(function ViewportFrame({
     '--sv-scale': String(scale),
   } as CSSProperties;
 
-  const iframeSandbox =
-    instance.mode === 'proxy'
-      ? 'allow-scripts allow-forms allow-popups allow-modals allow-presentation'
-      : 'allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-presentation';
+  const iframeClass = isNative
+    ? 'w-full h-full border-0 block bg-black'
+    : 'w-[var(--sv-lw)] h-[var(--sv-lh)] border-0 block bg-black origin-top-left [transform:scale(var(--sv-scale))]';
+
+  const showLoader = resolved.kind === 'loading' || iframeBusy;
 
   return (
     <div
@@ -68,25 +135,37 @@ export const ViewportFrame = memo(function ViewportFrame({
         isMobile ? 'rounded-[22px]' : 'rounded-[10px]'
       }`}
     >
-      {instance.loading && (
+      {showLoader && (
         <div className="absolute inset-x-0 top-0 h-[2px] z-20 overflow-hidden bg-neutral-900 pointer-events-none">
           <div className="h-full w-full bg-white origin-left animate-frame-progress" />
         </div>
       )}
 
-      <iframe
-        key={`${instance.id}:${instance.session}:${instance.mode}:${instance.mode === 'direct' ? instance.nonce : 0}`}
-        src={src}
-        title={`${instance.profile.kind}-${displayIndex}`}
-        sandbox={iframeSandbox}
-        referrerPolicy="no-referrer"
-        onLoad={() => onLoaded(instance.id)}
-        className={
-          isNative
-            ? 'w-full h-full border-0 block bg-black'
-            : 'w-[var(--sv-lw)] h-[var(--sv-lh)] border-0 block bg-black origin-top-left [transform:scale(var(--sv-scale))]'
-        }
-      />
+      {resolved.kind === 'srcdoc' && (
+        <iframe
+          ref={iframeRef}
+          key={`${instance.id}:${instance.session}:doc`}
+          srcDoc={resolved.srcDoc}
+          title={`${instance.profile.kind}-${displayIndex}`}
+          sandbox="allow-scripts allow-forms allow-popups allow-modals allow-presentation"
+          referrerPolicy="no-referrer"
+          onLoad={() => setIframeBusy(false)}
+          className={iframeClass}
+        />
+      )}
+
+      {resolved.kind === 'direct' && (
+        <iframe
+          ref={iframeRef}
+          key={`${instance.id}:${instance.session}:direct:${combinedNonce}`}
+          src={resolved.directUrl}
+          title={`${instance.profile.kind}-${displayIndex}`}
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-presentation"
+          referrerPolicy="no-referrer"
+          onLoad={() => setIframeBusy(false)}
+          className={iframeClass}
+        />
+      )}
     </div>
   );
 });
